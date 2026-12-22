@@ -129,3 +129,7 @@ label { font-size: 13px; color: var(--muted); display: block; margin-bottom: 4px
   .card { break-inside: avoid; }
   .card img.arte { height: 140px; }
 }
+
+.barra-acoes { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0 14px; }
+.barra-acoes button { padding: 9px 16px; font-weight: 600; }
+@media print { .barra-acoes { display: none !important; } }

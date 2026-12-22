@@ -24,6 +24,8 @@ export default function PainelPage() {
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
   const [mostrarNovo, setMostrarNovo] = useState(false);
+  const [mostrarImportar, setMostrarImportar] = useState(false);
+  const [mostrarImagens, setMostrarImagens] = useState(false);
   const [mostrarLote, setMostrarLote] = useState(false);
 
   const isAdmin = profile?.role === "admin";
@@ -134,6 +136,38 @@ export default function PainelPage() {
     await atualizarPedido(p.id, { imagem_path: path });
   }
 
+  // ---------- Exportar CSV (todos) ----------
+  async function exportarCsv() {
+    const supabase = getSupabase(); if (!supabase) return;
+    const { data, error } = await supabase.from("pedidos").select("*")
+      .order("report_date", { ascending: true, nullsFirst: false })
+      .order("created_at", { ascending: true });
+    if (error) { setErro("Erro ao exportar CSV: " + error.message); return; }
+    const todos = (data ?? []) as Pedido[];
+    const esc = (v: string | number | null | undefined) => {
+      const t = v === null || v === undefined ? "" : String(v);
+      return /[";\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+    };
+    const cab = ["Cliente","Marca","Vendedora","Produto","ml","Quantidade","Produção","Status","Gráfica","Tipo de impressão","Lote","Data do relatório","Enviado em"];
+    const linhas = todos.map((ped) => [
+      ped.cliente, ped.marca, ped.vendedora, ped.produto, ped.ml, ped.quantidade,
+      calcularProducao(ped.quantidade, ped.tipo_impressao, ped.ml).producao,
+      ped.status === "a_enviar" ? "A enviar" : ped.status === "enviado" ? "Enviado" : "Arquivado",
+      graficas.find((g) => g.id === ped.grafica_id)?.nome ?? "",
+      ped.tipo_impressao === "a3" ? "Folha A3" : ped.tipo_impressao === "rolo" ? "Rolo" : "",
+      ped.lote, ped.report_date ? formatarData(ped.report_date) : "",
+      ped.sent_at ? formatarData(ped.sent_at) : "",
+    ].map(esc).join(";"));
+    const blob = new Blob(["\uFEFF" + [cab.join(";"), ...linhas].join("\r\n")],
+      { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `sistema-grafica-pedidos-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   // ---------- Filtros ----------
   const produtos = useMemo(() => [...new Set(pedidos.map((p) =>
     p.produto.replace(/\d+\s*ml/i, "").replace(/personalizado|exclusivo/gi, "").trim()))].sort(), [pedidos]);
@@ -181,13 +215,38 @@ export default function PainelPage() {
         </span>
         <div className="spacer" />
         <span className="acoes-topo" style={{ display: "flex", gap: 8 }}>
-          <button onClick={() => window.print()}>Gerar PDF (filtro atual)</button>
           <button onClick={sair}>Sair</button>
         </span>
       </header>
 
       <main className="container">
         {erro && <div className="erro">{erro}</div>}
+
+        <section className="barra-acoes">
+          {canWrite && (
+            <button className="primario" onClick={() => setMostrarNovo(!mostrarNovo)}>+ Novo pedido</button>
+          )}
+          {isAdmin && (
+            <button className="primario" onClick={() => setMostrarImportar(!mostrarImportar)}>Importar relatório</button>
+          )}
+          {canWrite && (
+            <button className="primario" onClick={() => setMostrarImagens(!mostrarImagens)}>Adicionar imagens</button>
+          )}
+          <button className="primario" onClick={() => window.print()}>Gerar PDF</button>
+          <button onClick={exportarCsv}>Exportar CSV (todos)</button>
+        </section>
+
+        {mostrarNovo && canWrite && (
+          <FormularioPedido graficas={graficas}
+            onSalvo={() => { setMostrarNovo(false); setAba("a_enviar"); carregar(); }} />
+        )}
+        {mostrarImportar && isAdmin && (
+          <ImportarRelatorio onImportado={() => { setMostrarImportar(false); setAba("novos"); carregar(); }} />
+        )}
+        {mostrarImagens && canWrite && (
+          <AdicionarImagens pedidos={pedidos}
+            onConcluido={() => { setMostrarImagens(false); carregar(); }} />
+        )}
 
         <section className="resumo">
           <div className="caixa atrasado"><b>{atrasados.length}</b><span>Atrasados</span></div>
@@ -232,15 +291,7 @@ export default function PainelPage() {
           <button className={aba === "enviados" ? "ativa" : ""} onClick={() => setAba("enviados")}>
             Enviados ({pedidos.filter((p) => p.status === "enviado").length})
           </button>
-          {canWrite && (
-            <button onClick={() => setMostrarNovo(!mostrarNovo)}>+ Novo pedido manual</button>
-          )}
         </nav>
-
-        {mostrarNovo && canWrite && (
-          <FormularioPedido graficas={graficas}
-            onSalvo={() => { setMostrarNovo(false); carregar(); }} />
-        )}
 
         <section className="filtros">
           <input placeholder="Buscar cliente ou produto..." value={busca}
@@ -485,5 +536,303 @@ function FormularioLote({ onSalvo }: { onSalvo: () => void }) {
       {erro && <div className="erro">{erro}</div>}
       <button className="primario" type="submit">Salvar lote</button>
     </form>
+  );
+}
+
+// ================= Importar relatório Salesforce =================
+
+const MARCAS_EXCLUIDAS = [
+  "de outro mundo", "nossa marca", "premium", "braawo", "de outra house",
+  "villa belle", "me use para limpar seu vinil", "look spray lab",
+];
+const STATUS_FECHADOS = ["negocio fechado", "fechado e ganho", "fechado"];
+
+function normalizar(t: string): string {
+  return t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+interface LinhaRelatorio {
+  cliente: string; marca: string | null; vendedora: string | null;
+  produto: string; quantidade: number; status: string;
+}
+
+function dividirLinha(linha: string): string[] {
+  const sep = linha.includes("\t") ? "\t"
+    : linha.includes("|") ? "|"
+    : (linha.match(/;/g)?.length ?? 0) >= 3 ? ";"
+    : ",";
+  // divisão simples respeitando aspas duplas
+  const partes: string[] = [];
+  let atual = "", dentroAspas = false;
+  for (let i = 0; i < linha.length; i++) {
+    const c = linha[i];
+    if (c === '"') {
+      if (dentroAspas && linha[i + 1] === '"') { atual += '"'; i++; }
+      else dentroAspas = !dentroAspas;
+    } else if (c === sep && !dentroAspas) { partes.push(atual.trim()); atual = ""; }
+    else atual += c;
+  }
+  partes.push(atual.trim());
+  return partes;
+}
+
+function analisarRelatorio(texto: string): { linhas: LinhaRelatorio[]; erro?: string } {
+  const brutas = texto.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (brutas.length < 2) return { linhas: [], erro: "Cole o relatório com a linha de cabeçalho e pelo menos um registro." };
+  const cab = dividirLinha(brutas[0]).map(normalizar);
+  const idx = (...nomes: string[]) => cab.findIndex((c) => nomes.some((n) => c.includes(n)));
+  const iCliente = idx("cliente", "oportunidade", "conta");
+  const iMarca = idx("marca", "grupo");
+  const iVendedora = idx("vendedor", "proprietario", "responsavel");
+  const iProduto = idx("produto");
+  const iQtd = idx("quantidade", "qtd", "unidades");
+  const iStatus = idx("status", "fase", "etapa", "estagio");
+  if (iCliente < 0 || iProduto < 0 || iQtd < 0 || iStatus < 0) {
+    return { linhas: [], erro: "Não achei as colunas Cliente/Oportunidade, Produto, Quantidade e Status/Fase no cabeçalho. Confira o formato abaixo." };
+  }
+  const linhas: LinhaRelatorio[] = [];
+  for (const bruta of brutas.slice(1)) {
+    const c = dividirLinha(bruta);
+    if (c.length <= Math.max(iCliente, iProduto, iQtd, iStatus)) continue;
+    const qtd = parseInt(c[iQtd].replace(/\D/g, ""), 10);
+    if (!c[iCliente] || Number.isNaN(qtd)) continue;
+    linhas.push({
+      cliente: c[iCliente],
+      marca: iMarca >= 0 && c[iMarca] ? c[iMarca] : null,
+      vendedora: iVendedora >= 0 && c[iVendedora] ? c[iVendedora] : null,
+      produto: c[iProduto] ?? "",
+      quantidade: qtd,
+      status: c[iStatus] ?? "",
+    });
+  }
+  if (!linhas.length) return { linhas, erro: "Nenhum registro válido encontrado nas linhas coladas." };
+  return { linhas };
+}
+
+function classificar(l: LinhaRelatorio): { status: "candidato" | "descartado"; motivo: string | null } {
+  const marca = normalizar(l.marca ?? "");
+  const produto = normalizar(l.produto);
+  const status = normalizar(l.status);
+  const motivos: string[] = [];
+  if (!STATUS_FECHADOS.some((s) => status === s || status.startsWith(s)))
+    motivos.push(`Status não fechado (${l.status || "não informado"})`);
+  const marcaExcluida = MARCAS_EXCLUIDAS.find((m) => marca.includes(m) || produto.includes(m));
+  if (marcaExcluida) motivos.push(`Marca excluída: ${l.marca ?? marcaExcluida}`);
+  if (!l.produto.trim() || produto === "nao informado" || produto === "sem produto")
+    motivos.push("Produto não informado");
+  else if (/\blenco\b/.test(produto))
+    motivos.push(produto.includes("com lenco") ? "Produto com lenço" : "Produto lenço");
+  return motivos.length
+    ? { status: "descartado", motivo: motivos.join(" e ") }
+    : { status: "candidato", motivo: null };
+}
+
+function ImportarRelatorio({ onImportado }: { onImportado: () => void }) {
+  const [dataRelatorio, setDataRelatorio] = useState(new Date().toISOString().slice(0, 10));
+  const [texto, setTexto] = useState("");
+  const [erro, setErro] = useState<string | null>(null);
+  const [resumo, setResumo] = useState<string | null>(null);
+  const [importando, setImportando] = useState(false);
+
+  async function lerArquivo(f: File) {
+    setTexto(await f.text());
+  }
+
+  async function importar() {
+    const supabase = getSupabase(); if (!supabase) return;
+    setErro(null); setResumo(null);
+    const { linhas, erro: erroAnalise } = analisarRelatorio(texto);
+    if (erroAnalise) { setErro(erroAnalise); return; }
+    setImportando(true);
+    try {
+      // lote do dia (reusa se já existir, para não duplicar a importação)
+      let { data: batch } = await supabase.from("import_batches").select("*")
+        .eq("report_date", dataRelatorio).eq("source", "salesforce").maybeSingle();
+      if (!batch) {
+        const ins = await supabase.from("import_batches")
+          .insert({ report_date: dataRelatorio, source: "salesforce", total_records: linhas.length })
+          .select().single();
+        if (ins.error) throw new Error(ins.error.message);
+        batch = ins.data;
+      }
+      // deduplicação contra itens já importados e pedidos existentes
+      const [{ data: itensExistentes }, { data: pedidosExistentes }] = await Promise.all([
+        supabase.from("import_items").select("cliente, produto, quantidade, report_date"),
+        supabase.from("pedidos").select("cliente, produto, quantidade, report_date"),
+      ]);
+      const chave = (c: string, p: string, q: number, d: string | null) =>
+        `${normalizar(c)}|${normalizar(p)}|${q}|${d ?? ""}`;
+      const jaImportados = new Set((itensExistentes ?? []).map((i) =>
+        chave(i.cliente, i.produto, i.quantidade, i.report_date)));
+      const jaPedidos = new Set((pedidosExistentes ?? []).map((p) =>
+        chave(p.cliente, p.produto, p.quantidade, p.report_date)));
+      const pedidoParecido = new Set((pedidosExistentes ?? []).map((p) =>
+        `${normalizar(p.cliente)}|${normalizar(p.produto)}|${p.quantidade}`));
+
+      let candidatos = 0, descartados = 0, duplicados = 0;
+      const novos = [];
+      for (const l of linhas) {
+        const k = chave(l.cliente, l.produto, l.quantidade, dataRelatorio);
+        if (jaImportados.has(k) || jaPedidos.has(k)) { duplicados++; continue; }
+        jaImportados.add(k);
+        const c = classificar(l);
+        if (c.status === "candidato") candidatos++; else descartados++;
+        novos.push({
+          batch_id: batch.id, cliente: l.cliente, produto: l.produto,
+          ml: extrairMl(l.produto), quantidade: l.quantidade,
+          vendedora: l.vendedora, marca: l.marca, status: c.status,
+          discard_reason: c.motivo, report_date: dataRelatorio,
+          possible_duplicate: c.status === "candidato" &&
+            pedidoParecido.has(`${normalizar(l.cliente)}|${normalizar(l.produto)}|${l.quantidade}`),
+        });
+      }
+      if (novos.length) {
+        const { error } = await supabase.from("import_items").insert(novos);
+        if (error) throw new Error(error.message);
+      }
+      await supabase.from("import_batches")
+        .update({ total_records: (batch.total_records ?? 0) + novos.length })
+        .eq("id", batch.id);
+      setResumo(`Importado: ${candidatos} candidato(s) em Novos, ${descartados} descartado(s) com motivo, ${duplicados} já existia(m) e foi(ram) ignorado(s).`);
+      setTimeout(onImportado, 1600);
+    } catch (e) {
+      setErro("Erro ao importar: " + (e instanceof Error ? e.message : String(e)) +
+        " — se for erro de permissão (RLS), rode o supabase/schema.sql atualizado no SQL Editor.");
+    } finally {
+      setImportando(false);
+    }
+  }
+
+  return (
+    <section className="formulario">
+      <h2 style={{ marginTop: 0, fontSize: 16 }}>Importar relatório Salesforce</h2>
+      <p style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
+        Cole a tabela do relatório (ou envie um arquivo .txt/.csv). Formato esperado:
+        primeira linha de <b>cabeçalho</b> com colunas de Cliente/Oportunidade, Marca/Grupo,
+        Vendedor(a), Produto, Quantidade e Status/Fase, separadas por tabulação, ponto e
+        vírgula, vírgula ou |. Só <b>Negócio Fechado / Fechado / Fechado e Ganho</b> vira
+        candidato em Novos; marcas excluídas, produto não informado e lenço (incl. com
+        lenço) entram como descartados com o motivo. Registros repetidos são ignorados.
+      </p>
+      <div className="campos">
+        <div><label>Data do relatório</label>
+          <input type="date" required value={dataRelatorio}
+            onChange={(e) => setDataRelatorio(e.target.value)} /></div>
+        <div><label>Arquivo .txt/.csv (opcional)</label>
+          <input type="file" accept=".txt,.csv,text/plain,text/csv"
+            onChange={(e) => { const f = e.target.files?.[0]; if (f) lerArquivo(f); }} /></div>
+      </div>
+      <label>Texto do relatório</label>
+      <textarea rows={8} value={texto} onChange={(e) => setTexto(e.target.value)}
+        placeholder={"Cliente\tMarca\tVendedora\tProduto\tQuantidade\tStatus\nÓtica Exemplo\tEXEMPLO\tKeila Lima\tLIMPA LENTES PERSONALIZADO 30ML\t200\tNegócio Fechado"} />
+      {erro && <div className="erro">{erro}</div>}
+      {resumo && <div className="aviso">{resumo}</div>}
+      <button className="primario" style={{ marginTop: 12 }} disabled={importando || !texto.trim()}
+        onClick={importar}>
+        {importando ? "Importando..." : "Importar para Novos"}
+      </button>
+    </section>
+  );
+}
+
+// ================= Adicionar imagens em lote =================
+
+interface ArquivoImagem { arquivo: File; pedidoId: string; automatico: boolean; }
+
+function sugerirPedido(nomeArquivo: string, pedidos: Pedido[]): string {
+  const base = normalizar(nomeArquivo.replace(/\.[^.]+$/, ""));
+  if (!base) return "";
+  const candidatos = pedidos.filter((p) => {
+    const cliente = normalizar(p.cliente);
+    return cliente && (base.includes(cliente) || cliente.includes(base));
+  });
+  // só sugere quando é inequívoco; senão, escolha manual
+  return candidatos.length === 1 ? candidatos[0].id : "";
+}
+
+function AdicionarImagens({ pedidos, onConcluido }:
+  { pedidos: Pedido[]; onConcluido: () => void }) {
+  const [arquivos, setArquivos] = useState<ArquivoImagem[]>([]);
+  const [erro, setErro] = useState<string | null>(null);
+  const [resumo, setResumo] = useState<string | null>(null);
+  const [subindo, setSubindo] = useState(false);
+  const ordenados = [...pedidos].sort((a, b) => a.cliente.localeCompare(b.cliente, "pt-BR"));
+
+  function escolher(lista: FileList | null) {
+    if (!lista) return;
+    setErro(null); setResumo(null);
+    setArquivos([...lista].map((arquivo) => {
+      const pedidoId = sugerirPedido(arquivo.name, pedidos);
+      return { arquivo, pedidoId, automatico: Boolean(pedidoId) };
+    }));
+  }
+
+  async function subir() {
+    const supabase = getSupabase(); if (!supabase) return;
+    const escolhidos = arquivos.filter((a) => a.pedidoId);
+    if (!escolhidos.length) { setErro("Escolha o pedido de pelo menos uma imagem."); return; }
+    setSubindo(true); setErro(null);
+    let ok = 0; const falhas: string[] = [];
+    for (const a of escolhidos) {
+      const ext = a.arquivo.name.split(".").pop() ?? "png";
+      const path = `${a.pedidoId}/${Date.now()}-${ok}.${ext}`;
+      const up = await supabase.storage.from("artes").upload(path, a.arquivo);
+      if (up.error) { falhas.push(`${a.arquivo.name}: ${up.error.message}`); continue; }
+      const upd = await supabase.from("pedidos").update({ imagem_path: path }).eq("id", a.pedidoId);
+      if (upd.error) { falhas.push(`${a.arquivo.name}: ${upd.error.message}`); continue; }
+      ok++;
+    }
+    setSubindo(false);
+    if (falhas.length) setErro("Falhas: " + falhas.join(" · "));
+    setResumo(`${ok} imagem(ns) enviada(s) e ligada(s) ao pedido.`);
+    if (ok && !falhas.length) setTimeout(onConcluido, 1400);
+  }
+
+  return (
+    <section className="formulario">
+      <h2 style={{ marginTop: 0, fontSize: 16 }}>Adicionar imagens das artes</h2>
+      <p style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5 }}>
+        Selecione vários arquivos de uma vez. Quando o nome do arquivo contém o nome do
+        cliente (sem importar acento/caixa) e só um pedido combina, ele já vem sugerido —
+        confira a correspondência antes de enviar. Sem combinação clara, escolha o pedido
+        manualmente; nada é ligado sozinho no escuro.
+      </p>
+      <input type="file" accept="image/*" multiple
+        onChange={(e) => escolher(e.target.files)} />
+      {arquivos.length > 0 && (
+        <div style={{ marginTop: 14, display: "grid", gap: 8 }}>
+          {arquivos.map((a, i) => (
+            <div key={i} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "center" }}>
+              <span style={{ fontSize: 13 }}>
+                {a.arquivo.name}{" "}
+                {a.automatico
+                  ? <span className="selo verde">sugerido pelo nome</span>
+                  : <span className="selo amarelo">escolha o pedido</span>}
+              </span>
+              <select value={a.pedidoId} onChange={(e) => {
+                const copia = [...arquivos];
+                copia[i] = { ...copia[i], pedidoId: e.target.value, automatico: false };
+                setArquivos(copia);
+              }}>
+                <option value="">Não enviar / escolher depois</option>
+                {ordenados.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.cliente} — {p.produto} ({p.quantidade} un.)
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+        </div>
+      )}
+      {erro && <div className="erro">{erro}</div>}
+      {resumo && <div className="aviso">{resumo}</div>}
+      {arquivos.length > 0 && (
+        <button className="primario" style={{ marginTop: 12 }} disabled={subindo} onClick={subir}>
+          {subindo ? "Enviando..." : `Enviar ${arquivos.filter((a) => a.pedidoId).length} imagem(ns)`}
+        </button>
+      )}
+    </section>
   );
 }

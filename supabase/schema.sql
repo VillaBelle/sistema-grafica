@@ -187,8 +187,18 @@ drop policy if exists graficas_write on public.graficas;
 create policy graficas_write on public.graficas for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
 
--- importação (batches/itens novos) entra pela service_role key (ignora RLS),
--- por isso não há policy de insert para usuários comuns aqui.
+-- importação manual pela tela (botão Importar relatório): só admin cria
+-- lote/itens e atualiza o lote; a importação automática continua podendo
+-- entrar pela service_role key (ignora RLS).
+drop policy if exists batches_insert on public.import_batches;
+create policy batches_insert on public.import_batches for insert to authenticated
+  with check (public.is_admin());
+drop policy if exists batches_update on public.import_batches;
+create policy batches_update on public.import_batches for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+drop policy if exists items_insert on public.import_items;
+create policy items_insert on public.import_items for insert to authenticated
+  with check (public.is_admin());
 
 -- A publishable key é pública: quem tiver a chave alcança a API, então o RLS
 -- acima é a única barreira. Sem login, nenhuma tabela responde (todas as
