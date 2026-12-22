@@ -43,7 +43,7 @@ export default function CadastroPage() {
       setErro(
         error.message.includes("already registered")
           ? "Esse e-mail já tem cadastro. Tente entrar ou recuperar a senha."
-          : "Não deu para cadastrar. Confira os dados e tente de novo."
+          : `Não deu para cadastrar: ${error.message}`
       );
       return;
     }
