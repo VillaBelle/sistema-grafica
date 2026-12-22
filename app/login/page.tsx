@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { getSupabase, supabaseConfigurado } from "@/lib/supabase";
 
@@ -9,6 +10,7 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [senha, setSenha] = useState("");
   const [erro, setErro] = useState<string | null>(null);
+  const [aviso, setAviso] = useState<string | null>(null);
   const [carregando, setCarregando] = useState(false);
 
   async function entrar(e: React.FormEvent) {
@@ -26,10 +28,24 @@ export default function LoginPage() {
     router.replace("/");
   }
 
+  async function esqueciSenha() {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    if (!email) {
+      setErro("Preencha seu e-mail acima e clique de novo em “Esqueci minha senha”.");
+      return;
+    }
+    setErro(null);
+    await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: `${window.location.origin}/redefinir-senha`,
+    });
+    setAviso("Se esse e-mail tiver cadastro, enviamos um link para você criar uma nova senha.");
+  }
+
   return (
     <div className="login-caixa">
       <h1>Sistema Gráfica</h1>
-      <p>Entre com o e-mail e a senha que você recebeu.</p>
+      <p>Entre com seu e-mail e sua senha.</p>
 
       {!supabaseConfigurado ? (
         <div className="aviso">
@@ -64,9 +80,23 @@ export default function LoginPage() {
             />
           </div>
           {erro && <div className="erro">{erro}</div>}
+          {aviso && <div className="aviso">{aviso}</div>}
           <button className="primario" type="submit" disabled={carregando}>
             {carregando ? "Entrando..." : "Entrar"}
           </button>
+          <p style={{ marginTop: 16 }}>
+            Ainda não tem conta? <Link href="/cadastro">Criar minha conta</Link>
+            <br />
+            <a
+              href="#"
+              onClick={(e) => {
+                e.preventDefault();
+                esqueciSenha();
+              }}
+            >
+              Esqueci minha senha
+            </a>
+          </p>
         </form>
       )}
     </div>
