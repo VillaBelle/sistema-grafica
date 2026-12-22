@@ -56,8 +56,8 @@ O RLS no banco garante isso mesmo fora da tela. Usuário novo entra como
 4. **Table Editor → profiles**: ajuste o `role` de cada um
    (`admin` para o Alê; `vendas`/`visualizacao` para o resto).
 5. **Project Settings → API**: a **Project URL** deste projeto é
-   `https://clwzcmjozethurqjbujj.supabase.co` e a chave pública
-   (**publishable key**) é `sb_publishable_VAgcjDEKY3TtYu6KMgTG7A_1DWMSMf0`
+   `https://bgstqidaeygdgikvxsow.supabase.co` e a chave pública
+   (**publishable key**) é `sb_publishable_JK1xv5mfd43AnCxBeY72aw_kjC3o_ww`
    — ela é pública por design; quem protege os dados é o RLS do schema
    (sem login, nenhuma tabela responde). Já a chave secreta
    (**service_role / sb_secret**) nunca vai para o chat nem para o código:
@@ -88,12 +88,60 @@ git push -u origin main
 1. Em [vercel.com](https://vercel.com), **Add New → Project** e importe o
    repositório `VillaBelle/sistema-grafica`.
 2. Em **Environment Variables**, cadastre:
-   - `NEXT_PUBLIC_SUPABASE_URL` = `https://clwzcmjozethurqjbujj.supabase.co`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` = `sb_publishable_VAgcjDEKY3TtYu6KMgTG7A_1DWMSMf0`
+   - `NEXT_PUBLIC_SUPABASE_URL` = `https://bgstqidaeygdgikvxsow.supabase.co`
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` = `sb_publishable_JK1xv5mfd43AnCxBeY72aw_kjC3o_ww`
    - (`SUPABASE_SERVICE_ROLE_KEY` = chave secreta, só quando a importação
      automática existir; cadastrada pelo Alê direto na Vercel)
 3. **Deploy**. O sistema nasce em `https://sistema-grafica.vercel.app`
    (ou nome parecido que a Vercel gerar). Cada push na `main` republica.
+
+## API para a Belle alimentar o sistema (importação, pedidos e artes)
+
+Rotas de servidor para a Belle fazer de fora o que hoje faz no painel do
+Muse. Todas exigem o header `x-import-token` e usam a service_role key
+(ignora RLS) só no servidor.
+
+**Variáveis novas na Vercel** (Settings → Environment Variables; depois
+redeploy). Os valores nunca vão para o GitHub nem para o chat:
+
+- `SUPABASE_SERVICE_ROLE_KEY` = chave secreta do Supabase
+  (**Project Settings → API Keys**, a `sb_secret_...`/`service_role`).
+  Sem `NEXT_PUBLIC_` no nome: ela não pode chegar ao navegador.
+- `IMPORT_TOKEN` = um token forte inventado pelo Alê (ex.: 40+ caracteres
+  aleatórios de um gerador de senhas). É a "senha" que a Belle apresenta
+  em cada chamada; trocar o valor na Vercel revoga o acesso antigo.
+
+Sem essas variáveis as rotas respondem 500 dizendo o que falta; com token
+errado/ausente, 401.
+
+| Rota | O que faz |
+|---|---|
+| `POST /api/importar` | Relatório Salesforce → aba **Novos**: `{ reportDate, source?, candidates: [...], discarded: [{..., motivo}] }`. Deduplica e é idempotente (reenviar não duplica); aprovação continua só do Alê. |
+| `POST /api/pedidos` | Cadastra pedido completo (cliente, produto, quantidade, marca, vendedora, ml, gráfica pelo nome, tipo_impressao `a3`/`rolo`, lote, report_date, observacao, urgente, prazo, status). Se já existir igual (cliente+produto+quantidade+report_date), devolve o existente com `duplicado: true`. |
+| `PATCH /api/pedidos` | Atualiza detalhes de um pedido por `pedidoId` ou cliente+produto+quantidade+report_date (gráfica, impressão, lote, status, sent_at, observação...). |
+| `POST /api/pedidos/imagem` | Sobe a arte em base64 para o bucket `artes` e grava `imagem_path`: `{ pedidoId ou chave, fileName, contentType, dataBase64 }` (png/jpeg/webp/gif/avif, até 10 MB). |
+
+Exemplos (troque o domínio e use o token real só na hora da chamada):
+
+```bash
+curl -X POST https://sistema-grafica-tau.vercel.app/api/importar \
+  -H "Content-Type: application/json" \
+  -H "x-import-token: SEU_TOKEN" \
+  -d '{"reportDate":"2026-12-22",
+       "candidates":[{"cliente":"Ótica Exemplo","marca":"EXEMPLO",
+                      "vendedora":"Keila Lima",
+                      "produto":"LIMPA LENTES PERSONALIZADO 30ML",
+                      "quantidade":200}],
+       "discarded":[{"cliente":"Loja X","produto":"Lenço","quantidade":100,
+                     "motivo":"Produto lenço"}]}'
+
+curl -X PATCH https://sistema-grafica-tau.vercel.app/api/pedidos \
+  -H "Content-Type: application/json" \
+  -H "x-import-token: SEU_TOKEN" \
+  -d '{"cliente":"Ótica Exemplo","produto":"LIMPA LENTES PERSONALIZADO 30ML",
+       "quantidade":200,"report_date":"2026-12-22",
+       "grafica":"Flycoop","tipo_impressao":"a3","lote":"L: LL135-30-26"}'
+```
 
 ## O que ainda falta (próximas etapas)
 
@@ -102,9 +150,10 @@ git push -u origin main
   usuário criado, o login não entra).
 - **Migração dos dados** do painel atual do Muse (pedidos, imagens, lotes,
   candidatos em Novos) para as tabelas daqui.
-- **Importação automática da Salesforce** de manhã para a aba Novos,
-  escrevendo em `import_batches`/`import_items` com a service_role key —
-  aprovação continua sendo só do Alê, como hoje.
+- **Importação automática da Salesforce** de manhã para a aba Novos: a API
+  (`POST /api/importar`, acima) já existe; falta cadastrar
+  `SUPABASE_SERVICE_ROLE_KEY` + `IMPORT_TOKEN` na Vercel e apontar a rotina
+  da Belle para ela — aprovação continua sendo só do Alê, como hoje.
 - Relatórios por e-mail (diário 18h/7h e atenção de segunda) apontando para
   este sistema, quando ele estiver aprovado.
 - Ajustes finos do painel atual que ainda não vieram: seleção múltipla/
